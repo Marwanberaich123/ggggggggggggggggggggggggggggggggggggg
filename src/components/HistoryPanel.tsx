@@ -27,7 +27,7 @@ export function HistoryPanel({
       <section className="bg-white border border-[#E5E7EB] rounded-xl p-6">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <p className="text-[13px] font-medium text-[#6B7280]">الرصيد التجريبي المتاح</p>
+            <p className="text-[13px] font-medium text-[#6B7280]">الرصيد الافتراضي المتاح</p>
             <div className="mt-2 flex items-center gap-2.5">
               <CoinIcon className="w-7 h-7 shrink-0" />
               <span className="text-3xl font-bold tracking-tight text-[#111318] font-mono tabular-nums">
