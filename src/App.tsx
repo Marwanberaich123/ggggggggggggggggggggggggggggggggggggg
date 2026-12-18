@@ -28,12 +28,17 @@ export default function App() {
 
   const [query, setQuery] = useState('');
   const [lookupError, setLookupError] = useState<string | null>(null);
+  const [notFoundHandle, setNotFoundHandle] = useState<string | null>(null);
   const [isLookingUp, setIsLookingUp] = useState(false);
   const [profile, setProfile] = useState<TikTokProfile | null>(null);
 
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const lookupSeqRef = useRef(0);
+  const debounceTimerRef = useRef<number | null>(null);
+  const lastFetchedRef = useRef<string>('');
 
   const [selectedPreset, setSelectedPreset] = useState<number | null>(110);
   const [customAmount, setCustomAmount] = useState('');
@@ -64,9 +69,48 @@ export default function App() {
       ? Math.floor(parsedCustom)
       : selectedPreset ?? 0;
 
-  async function lookupUsername(rawInput: string) {
+  function clearPendingDebounce() {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      clearPendingDebounce();
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const clean = normalizeUsername(query);
+    if (!clean) {
+      clearPendingDebounce();
+      lastFetchedRef.current = '';
+      setNotFoundHandle(null);
+      return;
+    }
+    if (!isValidUsername(clean) || clean === lastFetchedRef.current) {
+      clearPendingDebounce();
+      return;
+    }
+    clearPendingDebounce();
+    debounceTimerRef.current = window.setTimeout(() => {
+      void lookupUsername(clean, {keepQueryText: true});
+    }, 500);
+    return () => clearPendingDebounce();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query]);
+
+  async function lookupUsername(
+    rawInput: string,
+    options?: {keepQueryText?: boolean; preserveExistingOnError?: boolean},
+  ) {
     const clean = normalizeUsername(rawInput);
+    clearPendingDebounce();
     setLookupError(null);
+    setNotFoundHandle(null);
     setSendError(null);
     setReceipt(null);
     setIsEditingName(false);
@@ -81,15 +125,28 @@ export default function App() {
       return;
     }
 
-    setQuery(clean);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++lookupSeqRef.current;
+    lastFetchedRef.current = clean;
+
+    if (!options?.keepQueryText) {
+      setQuery(clean);
+    }
     setIsLookingUp(true);
 
     try {
       const response = await fetch(
         `/api/tiktok-profile?username=${encodeURIComponent(clean)}`,
+        {signal: controller.signal},
       );
+      if (seq !== lookupSeqRef.current) return;
+
       if (response.ok) {
         const data = await response.json();
+        if (seq !== lookupSeqRef.current) return;
+
         if (data?.found && data?.profile) {
           setProfile({
             username: data.profile.username,
@@ -102,12 +159,26 @@ export default function App() {
           setIsLookingUp(false);
           return;
         }
+
+        if (data?.source === 'not_found') {
+          if (!options?.preserveExistingOnError) {
+            setProfile(null);
+            setNotFoundHandle(clean);
+          }
+          setIsLookingUp(false);
+          return;
+        }
       }
-    } catch {
-      // Fallback gracefully to demo profile preview
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
     }
 
-    setProfile(createDemoProfile(clean));
+    if (seq !== lookupSeqRef.current) return;
+    if (!options?.preserveExistingOnError) {
+      setProfile(createDemoProfile(clean));
+    }
     setIsLookingUp(false);
   }
 
@@ -226,10 +297,13 @@ export default function App() {
       source: tx.source,
     });
     setLookupError(null);
+    setNotFoundHandle(null);
     setSendError(null);
     setReceipt(null);
     setIsEditingName(false);
+    lastFetchedRef.current = tx.username;
     window.scrollTo({top: 0, behavior: 'smooth'});
+    void lookupUsername(tx.username, {preserveExistingOnError: true});
   }
 
   const insufficientBalance = Boolean(activeAmount > 0 && activeAmount > balance);
@@ -475,6 +549,33 @@ export default function App() {
                       <span>{profile.source === 'live' ? 'بيانات الحساب' : 'معاينة تجريبية'}</span>
                     </div>
                   </div>
+                </div>
+              ) : notFoundHandle ? (
+                <div className="flex items-center justify-between gap-4 py-3 animate-fade-up">
+                  <div className="flex items-center gap-4 min-w-0">
+                    <div className="w-16 h-16 rounded-full bg-[#FEF2F2] border border-[#FECACA] flex items-center justify-center shrink-0">
+                      <X className="w-5 h-5 text-[#DC2626]" aria-hidden="true" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-[#111318]">
+                        لم يُعثر على حساب باسم{' '}
+                        <span className="font-mono" dir="ltr">@{notFoundHandle}</span>
+                      </p>
+                      <p className="mt-0.5 text-[13px] text-[#6B7280]">
+                        تأكد من صحة اليوزرنيم على تيك توك لعرض صورته واسمه.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfile(createDemoProfile(notFoundHandle));
+                      setNotFoundHandle(null);
+                    }}
+                    className="text-xs font-medium text-[#374151] hover:text-[#111318] underline underline-offset-4 whitespace-nowrap shrink-0"
+                  >
+                    معاينة يدوية
+                  </button>
                 </div>
               ) : (
                 <div className="flex items-center gap-4 py-3 text-[#6B7280]">

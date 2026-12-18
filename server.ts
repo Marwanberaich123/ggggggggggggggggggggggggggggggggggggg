@@ -14,15 +14,58 @@ const ALLOWED_IMAGE_SUFFIXES = [
   '.tiktokcdn.com',
   '.tiktokcdn-us.com',
   '.tiktokcdn-eu.com',
+  '.tiktokcdn-asia.com',
   '.muscdn.com',
   '.ibyteimg.com',
   '.byteimg.com',
+  '.ibytedtos.com',
+  '.byteoversea.com',
+  '.ttwstatic.com',
   '.tiktokv.com',
   '.tiktok.com',
 ];
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
-const FETCH_TIMEOUT_MS = 4500;
+const FETCH_TIMEOUT_MS = 7000;
+const PROFILE_CACHE_TTL_MS = 5 * 60 * 1000;
+const PROFILE_CACHE_MAX = 150;
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+interface CachedProfilePayload {
+  found: boolean;
+  source: 'live' | 'not_found';
+  profile?: {
+    username: string;
+    displayName: string;
+    avatarUrl: string | null;
+    followers: number | null;
+    verified: boolean;
+  };
+  username?: string;
+  expiresAt: number;
+}
+
+const profileCache = new Map<string, CachedProfilePayload>();
+
+function getCachedProfile(username: string): CachedProfilePayload | null {
+  const entry = profileCache.get(username);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    profileCache.delete(username);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedProfile(username: string, payload: Omit<CachedProfilePayload, 'expiresAt'>): void {
+  if (profileCache.size >= PROFILE_CACHE_MAX) {
+    const oldestKey = profileCache.keys().next().value;
+    if (oldestKey) profileCache.delete(oldestKey);
+  }
+  profileCache.set(username, {...payload, expiresAt: Date.now() + PROFILE_CACHE_TTL_MS});
+}
 
 function isAllowedTikTokImageUrl(raw: string): URL | null {
   try {
@@ -34,6 +77,19 @@ function isAllowedTikTokImageUrl(raw: string): URL | null {
       (suffix) => host === suffix.slice(1) || host.endsWith(suffix),
     );
     if (!allowed) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedTikTokPageUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'www.tiktok.com' && host !== 'tiktok.com') return null;
     return parsed;
   } catch {
     return null;
@@ -71,7 +127,22 @@ interface ParsedProfile {
   verified: boolean;
 }
 
-function parseProfileFromHtml(html: string, fallbackUsername: string): ParsedProfile | null {
+type ParseResult =
+  | {status: 'found'; profile: ParsedProfile}
+  | {status: 'not_found'}
+  | {status: 'unknown'};
+
+function pickSafeAvatar(candidates: unknown[]): string | null {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      const safe = isAllowedTikTokImageUrl(candidate.trim());
+      if (safe) return safe.toString();
+    }
+  }
+  return null;
+}
+
+function parseProfileFromHtml(html: string, fallbackUsername: string): ParseResult {
   // 1. Try __UNIVERSAL_DATA_FOR_REHYDRATION__
   const universalMatch = html.match(
     /<script[^>]+id=["']__UNIVERSAL_DATA_FOR_REHYDRATION__["'][^>]*>([\s\S]*?)<\/script>/i,
@@ -83,29 +154,32 @@ function parseProfileFromHtml(html: string, fallbackUsername: string): ParsedPro
       const user = userDetail?.userInfo?.user;
       const stats = userDetail?.userInfo?.stats;
       if (user && typeof user.uniqueId === 'string') {
-        const rawAvatar =
-          typeof user.avatarLarger === 'string'
-            ? user.avatarLarger
-            : typeof user.avatarMedium === 'string'
-              ? user.avatarMedium
-              : typeof user.avatarThumb === 'string'
-                ? user.avatarThumb
-                : null;
-        const safeAvatar = rawAvatar && isAllowedTikTokImageUrl(rawAvatar) ? rawAvatar : null;
+        const safeAvatar = pickSafeAvatar([
+          user.avatarMedium,
+          user.avatarLarger,
+          user.avatarThumb,
+        ]);
         const followerCount =
           typeof stats?.followerCount === 'number' && Number.isFinite(stats.followerCount)
             ? stats.followerCount
             : null;
         return {
-          username: user.uniqueId,
-          displayName:
-            typeof user.nickname === 'string' && user.nickname.trim()
-              ? user.nickname.trim()
-              : user.uniqueId,
-          avatarUrl: safeAvatar,
-          followers: followerCount,
-          verified: Boolean(user.verified),
+          status: 'found',
+          profile: {
+            username: user.uniqueId,
+            displayName:
+              typeof user.nickname === 'string' && user.nickname.trim()
+                ? user.nickname.trim()
+                : user.uniqueId,
+            avatarUrl: safeAvatar,
+            followers: followerCount,
+            verified: Boolean(user.verified),
+          },
         };
+      }
+      const statusCode = Number(userDetail?.statusCode);
+      if (statusCode === 10202 || statusCode === 10221 || statusCode === 10222) {
+        return {status: 'not_found'};
       }
     } catch {
       // Continue to fallback parsers
@@ -116,7 +190,6 @@ function parseProfileFromHtml(html: string, fallbackUsername: string): ParsedPro
   const ogTitle = extractMetaContent(html, 'og:title');
   const ogImage = extractMetaContent(html, 'og:image');
   if (ogTitle || ogImage) {
-    // Typical TikTok og:title format: "Name (@username) | TikTok"
     let cleanName = ogTitle || fallbackUsername;
     const parenIdx = cleanName.indexOf('(@');
     if (parenIdx > 0) {
@@ -131,21 +204,28 @@ function parseProfileFromHtml(html: string, fallbackUsername: string): ParsedPro
       lowerName === 'tiktok - make your day' ||
       lowerName === 'log in';
     if (!isGenericTikTok) {
-      const safeAvatar = ogImage && isAllowedTikTokImageUrl(ogImage) ? ogImage : null;
+      const safeAvatar = pickSafeAvatar([ogImage]);
       return {
-        username: fallbackUsername,
-        displayName: cleanName,
-        avatarUrl: safeAvatar,
-        followers: null,
-        verified: false,
+        status: 'found',
+        profile: {
+          username: fallbackUsername,
+          displayName: cleanName,
+          avatarUrl: safeAvatar,
+          followers: null,
+          verified: false,
+        },
       };
     }
   }
 
-  return null;
+  return {status: 'unknown'};
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<globalThis.Response> {
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<globalThis.Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -153,6 +233,35 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchTikTokPage(initialUrl: string): Promise<globalThis.Response | null> {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop < 3; hop += 1) {
+    const safePage = isAllowedTikTokPageUrl(currentUrl);
+    if (!safePage) return null;
+    const res = await fetchWithTimeout(
+      safePage.toString(),
+      {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
+        },
+      },
+      FETCH_TIMEOUT_MS,
+    );
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return null;
+      currentUrl = new URL(loc, safePage).toString();
+      continue;
+    }
+    return res;
+  }
+  return null;
 }
 
 async function startServer() {
@@ -178,45 +287,55 @@ async function startServer() {
       return;
     }
 
+    const cached = getCachedProfile(username);
+    if (cached) {
+      res.json({
+        found: cached.found,
+        source: cached.source,
+        profile: cached.profile,
+        username: cached.username,
+      });
+      return;
+    }
+
     try {
       const targetUrl = `https://www.tiktok.com/@${encodeURIComponent(username)}`;
-      const upstream = await fetchWithTimeout(
-        targetUrl,
-        {
-          method: 'GET',
-          redirect: 'manual',
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
-          },
-        },
-        FETCH_TIMEOUT_MS,
-      );
+      const upstream = await fetchTikTokPage(targetUrl);
 
-      if (upstream.ok) {
+      if (upstream && upstream.ok) {
         const html = await upstream.text();
         const parsed = parseProfileFromHtml(html, username);
-        if (parsed) {
-          res.json({
+        if (parsed.status === 'found') {
+          const payload = {
             found: true,
-            source: 'live',
+            source: 'live' as const,
             profile: {
-              username: parsed.username,
-              displayName: parsed.displayName,
-              avatarUrl: parsed.avatarUrl
-                ? `/api/avatar-proxy?url=${encodeURIComponent(parsed.avatarUrl)}`
+              username: parsed.profile.username,
+              displayName: parsed.profile.displayName,
+              avatarUrl: parsed.profile.avatarUrl
+                ? `/api/avatar-proxy?url=${encodeURIComponent(parsed.profile.avatarUrl)}`
                 : null,
-              followers: parsed.followers,
-              verified: parsed.verified,
+              followers: parsed.profile.followers,
+              verified: parsed.profile.verified,
             },
-          });
+          };
+          setCachedProfile(username, payload);
+          res.json(payload);
+          return;
+        }
+        if (parsed.status === 'not_found') {
+          const payload = {
+            found: false,
+            source: 'not_found' as const,
+            username,
+          };
+          setCachedProfile(username, payload);
+          res.json(payload);
           return;
         }
       }
     } catch {
-      // Fall through cleanly to demo preview response
+      // Fall through cleanly to fallback response
     }
 
     res.json({
@@ -242,9 +361,8 @@ async function startServer() {
           method: 'GET',
           redirect: 'manual',
           headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+            'User-Agent': BROWSER_UA,
+            Accept: 'image/webp,image/jpeg,image/png,*/*;q=0.8',
             Referer: 'https://www.tiktok.com/',
           },
         },
