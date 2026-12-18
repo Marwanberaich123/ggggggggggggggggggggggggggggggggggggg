@@ -1,0 +1,6 @@
+{
+  "name": "موزّع عملات تيك توك التجريبي",
+  "description": "منصة بسيطة وتجريبية للبحث عن حسابات تيك توك باليوزرنيم وتجربة توزيع العملات مع سجل فوري ورصيد افتراضي.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
